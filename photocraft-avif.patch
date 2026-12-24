@@ -1,0 +1,1049 @@
+From bce5df83e6ca10795b5bb753a4bbff9e0d1fc2d8 Mon Sep 17 00:00:00 2001
+From: Zyan93 <167783677+Zyan93@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 14:54:21 +0800
+Subject: [PATCH] AVIF: build the codec features into official builds so the
+ format opens
+
+craft-libs has had an AVIF encoder (ravif/rav1e) and a clean-room AV1 reader
+behind the `avif` and `avif-decode` features, but photocraft never forwarded
+them and the CI gate builds with `--features heif` only. A shipped macOS build
+therefore declines the format its own Info.plist advertises:
+
+    WARN photocraft_ui_egui::file_open: cannot open 136.jpg.avif:
+    codec: Avif: decoding is not available for this format
+
+Forward both features from photocraft-io and the two app crates, add them to
+GATE_ARGS and to every packaging script and workflow that passes `heif`, and
+let the Open and Save As type lists follow the codec capability table instead
+of a hardcoded row -- a build without `avif-decode` must not advertise a
+format File > Open then refuses. Save a Copy keeps a typed `.avif`, and offers
+the type only where the encoder keeps the document's samples.
+
+The assertions that encoded "PhotoCraft does not read AVIF" become caps-driven,
+so both feature configurations pass. Cargo.lock gains ravif, rav1e,
+avif-serialize and craft-video (34 packages), without which `--locked` refuses
+the new selection.
+---
+ .github/workflows/ci.yml                      |   2 +-
+ .github/workflows/freebsd.yml                 |   6 +-
+ Cargo.lock                                    | 343 +++++++++++++++++-
+ README.md                                     |   2 +-
+ apps/photocraft-cli/Cargo.toml                |   4 +
+ apps/photocraft/Cargo.toml                    |   4 +
+ book/src/formats/raster-formats.md            |   2 +-
+ crates/engine-core/src/cmd/file_cmds/tests.rs |   5 +-
+ crates/io/Cargo.toml                          |   4 +
+ crates/ui-egui/src/file_dialog/filters.rs     |  28 +-
+ crates/ui-egui/src/file_dialog/tests.rs       |  10 +-
+ docs/architecture.md                          |   2 +-
+ docs/file-format-parity.md                    |   7 +-
+ docs/gaps.md                                  |   3 +-
+ packaging/freebsd/package.sh                  |   4 +-
+ .../flatpak/ai.storyteller.photocraft.yml     |   2 +-
+ packaging/linux/package.sh                    |   8 +-
+ packaging/macos/package.sh                    |   2 +-
+ packaging/nightly-common.sh                   |   2 +-
+ packaging/windows/nightly.ps1                 |   2 +-
+ packaging/windows/package.ps1                 |   2 +-
+ xtask/src/main.rs                             |  17 +-
+ 22 files changed, 429 insertions(+), 32 deletions(-)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index e874f7f71..7b3071a17 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -207,7 +207,7 @@ jobs:
+       after-archive-command: cargo xtask-gate doctest
+       test-shards: 4
+       shard-archives: true
+-      # The tests and panic_hunt with `--locked --features heif` (TEST_TARGETS in xtask/src/main.rs).
++      # The tests and panic_hunt with `--locked --features heif,avif,avif-decode` (TEST_TARGETS in xtask/src/main.rs).
+       shard-command: bash scripts/ci-test-shard.sh --gpu-shard
+ 
+   # The Windows tests and Clippy, when `platforms` says the run needs them, in windows-xwin-gate.yml:
+diff --git a/.github/workflows/freebsd.yml b/.github/workflows/freebsd.yml
+index b1e8d74e4..ce62e93c6 100644
+--- a/.github/workflows/freebsd.yml
++++ b/.github/workflows/freebsd.yml
+@@ -32,15 +32,15 @@ jobs:
+       # were compiled at opt-level 1 rather than Cargo.toml's test-profile opt-level 0, and that
+       # rustc ran the 12 GB guest out of memory (SIGKILL, nightly and dispatched runs on both
+       # legs).
+-      cargo-build-extra-args: "--features heif --profile test"
++      cargo-build-extra-args: "--features heif,avif,avif-decode --profile test"
+       # The test commands reuse that build only if they resolve the same features. `-p
+       # photocraft-ui-egui` (or `--exclude photocraft-ui-egui`) leaves out the other members'
+       # feature requests, so egui, epaint and the crates above them got new hashes and the test
+       # step rebuilt ui-egui's lib tests, where that rustc was SIGKILLed again. So ui-egui is
+-      # tested with the build's selection, `--workspace --features heif`. Excluding
++      # tested with the build's selection, `--workspace --features heif,avif,avif-decode`. Excluding
+       # photocraft-gpu leaves the resolution unchanged; its own command rebuilds only its graph.
+       # The VM's software Vulkan driver crashes (SIGSEGV) when several tests set up a device at
+       # once, so photocraft-gpu's tests and the integration tests (ui-egui's among them; one
+       # command runs them all) run one at a time.
+-      custom-test-command: "CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked --features heif --exclude photocraft-gpu --lib --bins && CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked --features heif --exclude photocraft-gpu --doc && CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked --features heif --exclude photocraft-gpu --test '*' -- --test-threads=1 && CARGO_PROFILE_DEV_DEBUG=0 cargo test -p photocraft-gpu --locked -- --test-threads=1"
++      custom-test-command: "CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked --features heif,avif,avif-decode --exclude photocraft-gpu --lib --bins && CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked --features heif,avif,avif-decode --exclude photocraft-gpu --doc && CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked --features heif,avif,avif-decode --exclude photocraft-gpu --test '*' -- --test-threads=1 && CARGO_PROFILE_DEV_DEBUG=0 cargo test -p photocraft-gpu --locked -- --test-threads=1"
+       run-package-check: true
+diff --git a/Cargo.lock b/Cargo.lock
+index 9b7284a89..4f51d05f6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -163,6 +163,24 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "aligned"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ee4508988c62edf04abd8d92897fca0c2995d907ce1dfeaf369dac3716a40685"
++dependencies = [
++ "as-slice",
++]
++
++[[package]]
++name = "aligned-vec"
++version = "0.6.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc890384c8602f339876ded803c97ad529f3842aba97f6392b3dba0dd171769b"
++dependencies = [
++ "equator",
++]
++
+ [[package]]
+ name = "alloc-no-stdlib"
+ version = "2.0.4"
+@@ -329,6 +347,12 @@ version = "1.0.104"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+ 
++[[package]]
++name = "arbitrary"
++version = "1.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
++
+ [[package]]
+ name = "arboard"
+ version = "3.7.0"
+@@ -350,6 +374,17 @@ dependencies = [
+  "x11rb",
+ ]
+ 
++[[package]]
++name = "arg_enum_proc_macro"
++version = "0.3.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0ae92a5119aa49cdbcf6b9f893fe4e1d98b04ccbf82ee0584ad948a44a734dea"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "arrayref"
+ version = "0.3.9"
+@@ -371,6 +406,15 @@ version = "1.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
+ 
++[[package]]
++name = "as-slice"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "516b6b4f0e40d50dcda9365d53964ec74560ad4284da2e7fc97122cd83174516"
++dependencies = [
++ "stable_deref_trait",
++]
++
+ [[package]]
+ name = "ash"
+ version = "0.38.0+1.3.281"
+@@ -560,6 +604,49 @@ version = "1.5.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+ 
++[[package]]
++name = "av-scenechange"
++version = "0.14.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0f321d77c20e19b92c39e7471cf986812cbb46659d2af674adc4331ef3f18394"
++dependencies = [
++ "aligned",
++ "anyhow",
++ "arg_enum_proc_macro",
++ "arrayvec",
++ "log",
++ "num-rational",
++ "num-traits",
++ "pastey 0.1.1",
++ "rayon",
++ "thiserror 2.0.21",
++ "v_frame",
++ "y4m",
++]
++
++[[package]]
++name = "av1-grain"
++version = "0.2.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8cfddb07216410377231960af4fcab838eaa12e013417781b78bd95ee22077f8"
++dependencies = [
++ "anyhow",
++ "arrayvec",
++ "log",
++ "nom 8.0.0",
++ "num-rational",
++ "v_frame",
++]
++
++[[package]]
++name = "avif-serialize"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e7178fe5f7d460b13895ebb9dcb28a3a6216d2df2574a0806cb51b555d297f38"
++dependencies = [
++ "arrayvec",
++]
++
+ [[package]]
+ name = "base64"
+ version = "0.22.1"
+@@ -652,6 +739,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "bitstream-io"
++version = "4.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7eff00be299a18769011411c9def0d827e8f2d7bf0c3dbf53633147a8867fd1f"
++dependencies = [
++ "no_std_io2",
++]
++
+ [[package]]
+ name = "blake3"
+ version = "1.8.7"
+@@ -795,6 +891,12 @@ dependencies = [
+  "alloc-stdlib 0.3.0",
+ ]
+ 
++[[package]]
++name = "built"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5c0e531d93d39c34eef561e929e8a7f86d77a5af08aac4f6d6e39976c51858e9"
++
+ [[package]]
+ name = "bumpalo"
+ version = "3.20.3"
+@@ -2035,6 +2137,7 @@ name = "craft-image-codecs"
+ version = "0.1.0"
+ source = "git+https://github.com/storytold/craft-libs?rev=1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3#1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3"
+ dependencies = [
++ "avif-serialize",
+  "bytemuck",
+  "craft-color",
+  "craft-color-transform",
+@@ -2043,6 +2146,7 @@ dependencies = [
+  "craft-jpeg",
+  "craft-metadata",
+  "craft-tiff",
++ "craft-video",
+  "crc32fast",
+  "exr",
+  "flate2",
+@@ -2052,6 +2156,8 @@ dependencies = [
+  "image-webp",
+  "jpeg-encoder",
+  "png 0.18.1",
++ "rav1e",
++ "ravif",
+  "rayon",
+  "serde_json",
+  "sha2 0.10.9",
+@@ -2903,6 +3009,15 @@ dependencies = [
+  "zip",
+ ]
+ 
++[[package]]
++name = "craft-video"
++version = "0.1.0"
++source = "git+https://github.com/storytold/craft-libs?rev=1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3#1e872cb47ad5b32bf2d2e3c5aa30e2b9eec913f3"
++dependencies = [
++ "craft-media",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "craft-wayland"
+ version = "0.1.0"
+@@ -3707,6 +3822,26 @@ dependencies = [
+  "brotli-decompressor 6.3.2",
+ ]
+ 
++[[package]]
++name = "equator"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4711b213838dfee0117e3be6ac926007d7f433d7bbe33595975d4190cb07e6fc"
++dependencies = [
++ "equator-macro",
++]
++
++[[package]]
++name = "equator-macro"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "44f23cf4b44bfce11a86ace86f8a73ffdec849c9fd00a386a53d278bd9e81fb3"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "equivalent"
+ version = "1.0.3"
+@@ -4982,6 +5117,8 @@ dependencies = [
+  "num-traits",
+  "png 0.18.1",
+  "qoi",
++ "ravif",
++ "rgb",
+  "tiff",
+  "zune-core",
+  "zune-jpeg",
+@@ -5009,6 +5146,12 @@ version = "0.15.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
+ 
++[[package]]
++name = "imgref"
++version = "1.12.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
++
+ [[package]]
+ name = "indexmap"
+ version = "2.14.2"
+@@ -5060,6 +5203,17 @@ dependencies = [
+  "hybrid-array",
+ ]
+ 
++[[package]]
++name = "interpolate_name"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c34819042dc3d3971c46c2190835914dfbe0c3c13f61449b2997f4e9722dfa60"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "inventory"
+ version = "0.3.25"
+@@ -5131,6 +5285,15 @@ dependencies = [
+  "either",
+ ]
+ 
++[[package]]
++name = "itertools"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
++dependencies = [
++ "either",
++]
++
+ [[package]]
+ name = "itertools"
+ version = "0.15.0"
+@@ -5574,6 +5737,16 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libfuzzer-sys"
++version = "0.4.13"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
++dependencies = [
++ "arbitrary",
++ "cc",
++]
++
+ [[package]]
+ name = "libloading"
+ version = "0.8.9"
+@@ -5737,6 +5910,15 @@ version = "0.4.35"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+ 
++[[package]]
++name = "loop9"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
++dependencies = [
++ "imgref",
++]
++
+ [[package]]
+ name = "lopdf"
+ version = "0.38.0"
+@@ -5777,6 +5959,15 @@ version = "0.3.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
+ 
++[[package]]
++name = "maybe-rayon"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8ea1f30cedd69f0a2954655f7188c6a834246d2bcf1e315e2ac40c4b24dc9519"
++dependencies = [
++ "cfg-if",
++]
++
+ [[package]]
+ name = "md-5"
+ version = "0.10.6"
+@@ -6002,6 +6193,12 @@ dependencies = [
+  "jni-sys 0.3.1",
+ ]
+ 
++[[package]]
++name = "new_debug_unreachable"
++version = "1.0.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
++
+ [[package]]
+ name = "nix"
+ version = "0.32.0"
+@@ -6014,6 +6211,15 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "no_std_io2"
++version = "0.9.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
++dependencies = [
++ "memchr",
++]
++
+ [[package]]
+ name = "nohash-hasher"
+ version = "0.2.0"
+@@ -6050,6 +6256,12 @@ dependencies = [
+  "nom 8.0.0",
+ ]
+ 
++[[package]]
++name = "noop_proc_macro"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
++
+ [[package]]
+ name = "notify"
+ version = "9.0.0"
+@@ -6088,6 +6300,16 @@ dependencies = [
+  "winapi",
+ ]
+ 
++[[package]]
++name = "num-bigint"
++version = "0.4.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
++dependencies = [
++ "num-integer",
++ "num-traits",
++]
++
+ [[package]]
+ name = "num-complex"
+ version = "0.4.6"
+@@ -6103,6 +6325,17 @@ version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+ 
++[[package]]
++name = "num-derive"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "num-integer"
+ version = "0.1.47"
+@@ -6112,6 +6345,17 @@ dependencies = [
+  "num-traits",
+ ]
+ 
++[[package]]
++name = "num-rational"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
++dependencies = [
++ "num-bigint",
++ "num-integer",
++ "num-traits",
++]
++
+ [[package]]
+ name = "num-traits"
+ version = "0.2.19"
+@@ -6801,6 +7045,18 @@ dependencies = [
+  "icu_properties",
+ ]
+ 
++[[package]]
++name = "paste"
++version = "1.0.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
++
++[[package]]
++name = "pastey"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
++
+ [[package]]
+ name = "pastey"
+ version = "0.2.3"
+@@ -7902,6 +8158,19 @@ name = "profiling"
+ version = "1.0.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
++dependencies = [
++ "profiling-procmacros",
++]
++
++[[package]]
++name = "profiling-procmacros"
++version = "1.0.18"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
++dependencies = [
++ "quote",
++ "syn 2.0.119",
++]
+ 
+ [[package]]
+ name = "proptest"
+@@ -8056,6 +8325,55 @@ version = "1.8.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
+ 
++[[package]]
++name = "rav1e"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "43b6dd56e85d9483277cde964fd1bdb0428de4fec5ebba7540995639a21cb32b"
++dependencies = [
++ "aligned-vec",
++ "arbitrary",
++ "arg_enum_proc_macro",
++ "arrayvec",
++ "av-scenechange",
++ "av1-grain",
++ "bitstream-io",
++ "built",
++ "cfg-if",
++ "interpolate_name",
++ "itertools 0.14.0",
++ "libc",
++ "libfuzzer-sys",
++ "log",
++ "maybe-rayon",
++ "new_debug_unreachable",
++ "noop_proc_macro",
++ "num-derive",
++ "num-traits",
++ "paste",
++ "profiling",
++ "rand 0.9.5",
++ "rand_chacha",
++ "simd_helpers",
++ "thiserror 2.0.21",
++ "v_frame",
++ "wasm-bindgen",
++]
++
++[[package]]
++name = "ravif"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e52310197d971b0f5be7fe6b57530dcd27beb35c1b013f29d66c1ad73fbbcc45"
++dependencies = [
++ "avif-serialize",
++ "imgref",
++ "loop9",
++ "quick-error 2.0.1",
++ "rav1e",
++ "rgb",
++]
++
+ [[package]]
+ name = "raw-window-handle"
+ version = "0.6.2"
+@@ -8335,7 +8653,7 @@ dependencies = [
+  "futures",
+  "indexmap",
+  "libc",
+- "pastey",
++ "pastey 0.2.3",
+  "pin-project-lite",
+  "rmcp-macros",
+  "schemars",
+@@ -8877,6 +9195,12 @@ dependencies = [
+  "simdutf8",
+ ]
+ 
++[[package]]
++name = "simd_helpers"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f48ea32978b7ad365bd1ecce83827746d5d50dc006a8c85112b7acc3c716e3e7"
++
+ [[package]]
+ name = "simdutf8"
+ version = "0.1.5"
+@@ -9956,6 +10280,17 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "v_frame"
++version = "0.3.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "666b7727c8875d6ab5db9533418d7c764233ac9c0cff1d469aec8fa127597be2"
++dependencies = [
++ "aligned-vec",
++ "num-traits",
++ "wasm-bindgen",
++]
++
+ [[package]]
+ name = "vello_common"
+ version = "0.0.8"
+@@ -11365,6 +11700,12 @@ version = "0.8.21"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
+ 
++[[package]]
++name = "y4m"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
++
+ [[package]]
+ name = "yeslogic-fontconfig-sys"
+ version = "6.0.1"
+diff --git a/README.md b/README.md
+index a133ec425..7a2ecc0a2 100644
+--- a/README.md
++++ b/README.md
+@@ -206,7 +206,7 @@ Every screenshot here is the real app at work on public-domain art, rendered off
+     </td>
+     <td width="33%" valign="top">
+       <h4>🗂️ Formats</h4>
+-      PSD and PSB, layered TIFF (Photoshop's layer data in the TIFF, read and written in either byte order), <a href="docs/pdn.md">Paint.NET PDN3 (read, with editable layers and all 14 blend modes)</a>, <a href="docs/ora.md">OpenRaster (read and write, with layers, groups and blend modes, for Krita, MyPaint and GIMP)</a>, <a href="docs/xcf.md">GIMP XCF (read, with layers, groups, masks, blend modes, channels and the selection)</a>, <a href="docs/kra.md">Krita .kra (read, with paint layers, groups, blend modes and transparency masks)</a>, SVG (opens as shape layers, places as a vector Smart Object), plus flat PNG, JPEG, TIFF, WebP (lossy and lossless), GIF, BMP, TGA, ICO, QOI, PNM, OpenEXR, Radiance HDR and FITS (astronomy images: 8/16-bit and 32-bit float, gray or RGB, header kept), and the native <code>.pcraft</code> format. Flat formats retain the depths they support: PNG keeps 8/16-bit samples, TIFF keeps 8/16-bit and 32-bit float samples, and OpenEXR keeps half/float samples; JPEG, WebP and the other 8-bit formats reduce higher-depth samples with an export warning. See the <a href="https://github.com/storytold/craft-libs/tree/main/crates/image-codecs#capability-matrix-default-build">codec capability matrix</a> for each format. HEIC photos from iPhone and Mac are read-only (included in official builds; optional <code>--features heif</code> for source builds). AVIF is write-only with the optional <code>avif</code> build feature; AVIF decoding and JPEG XL are unavailable. Affinity documents (<code>.af</code>, <code>.afdesign</code>, <code>.afphoto</code>, <code>.afpub</code>) open natively, read only, with artboards, layers, vectors, text, images and masks; effects, adjustments and other unsupported parts are listed in a warning, and Affinity export is unavailable.
++      PSD and PSB, layered TIFF (Photoshop's layer data in the TIFF, read and written in either byte order), <a href="docs/pdn.md">Paint.NET PDN3 (read, with editable layers and all 14 blend modes)</a>, <a href="docs/ora.md">OpenRaster (read and write, with layers, groups and blend modes, for Krita, MyPaint and GIMP)</a>, <a href="docs/xcf.md">GIMP XCF (read, with layers, groups, masks, blend modes, channels and the selection)</a>, <a href="docs/kra.md">Krita .kra (read, with paint layers, groups, blend modes and transparency masks)</a>, SVG (opens as shape layers, places as a vector Smart Object), plus flat PNG, JPEG, TIFF, WebP (lossy and lossless), GIF, BMP, TGA, ICO, QOI, PNM, OpenEXR, Radiance HDR and FITS (astronomy images: 8/16-bit and 32-bit float, gray or RGB, header kept), and the native <code>.pcraft</code> format. Flat formats retain the depths they support: PNG keeps 8/16-bit samples, TIFF keeps 8/16-bit and 32-bit float samples, and OpenEXR keeps half/float samples; JPEG, WebP and the other 8-bit formats reduce higher-depth samples with an export warning. See the <a href="https://github.com/storytold/craft-libs/tree/main/crates/image-codecs#capability-matrix-default-build">codec capability matrix</a> for each format. HEIC photos from iPhone and Mac are read-only (included in official builds; optional <code>--features heif</code> for source builds). AVIF is read and written in official builds too (optional <code>--features avif,avif-decode</code> for source builds; the web build encodes only); JPEG XL import is unavailable. Affinity documents (<code>.af</code>, <code>.afdesign</code>, <code>.afphoto</code>, <code>.afpub</code>) open natively, read only, with artboards, layers, vectors, text, images and masks; effects, adjustments and other unsupported parts are listed in a warning, and Affinity export is unavailable.
+     </td>
+     <td width="33%" valign="top">
+       <h4>🪄 The everyday essentials</h4>
+diff --git a/apps/photocraft-cli/Cargo.toml b/apps/photocraft-cli/Cargo.toml
+index 88656971f..648b01cec 100644
+--- a/apps/photocraft-cli/Cargo.toml
++++ b/apps/photocraft-cli/Cargo.toml
+@@ -11,6 +11,10 @@ default = ["gpu"]
+ # Open HEIC/HEIF photos (the optional craft-heif crate). Not default so distributors choose
+ # it; official builds (CI, packaging/, release) build with `--features heif`.
+ heif = ["photocraft-codecs/heif"]
++# Read and write AVIF (the optional `avif` encoder and `avif-decode` decoder of the same crate).
++# Built into the official native releases; the web build stays encode-only.
++avif = ["photocraft-codecs/avif"]
++avif-decode = ["photocraft-codecs/avif-decode"]
+ # Optional native GPU rendering backend, enabled by default in native CLI builds.
+ gpu = ["photocraft-automation/gpu"]
+ 
+diff --git a/apps/photocraft/Cargo.toml b/apps/photocraft/Cargo.toml
+index 708fcf18a..df2a14451 100644
+--- a/apps/photocraft/Cargo.toml
++++ b/apps/photocraft/Cargo.toml
+@@ -11,6 +11,10 @@ build = "build.rs"
+ # Open HEIC/HEIF photos (the optional craft-heif crate). Not default so distributors choose
+ # it; official builds (CI, packaging/, release) build with `--features heif`.
+ heif = ["photocraft-codecs/heif"]
++# Read and write AVIF (the optional `avif` encoder and `avif-decode` decoder of the same crate).
++# Built into the official native releases; the web build stays encode-only.
++avif = ["photocraft-codecs/avif"]
++avif-decode = ["photocraft-codecs/avif-decode"]
+ 
+ [lints]
+ workspace = true
+diff --git a/book/src/formats/raster-formats.md b/book/src/formats/raster-formats.md
+index 02dc57b96..cf3072ccd 100644
+--- a/book/src/formats/raster-formats.md
++++ b/book/src/formats/raster-formats.md
+@@ -1,6 +1,6 @@
+ # Raster formats
+ 
+-`photocraft-codecs` provides format detection, capability declarations, decode limits, metadata handling, and encoding for flat images. The default build declares read/write support for PNG, JPEG, TIFF, WebP, GIF, BMP, TGA, ICO, Netpbm/PFM, QOI, OpenEXR, and Radiance HDR. HEIF/HEIC (iPhone and Mac photos) is read-only, decoded in pure Rust by `heic-rs` through the optional `craft-heif` (craft-libs) crate. It is a build-time choice behind the `heif` cargo feature (`cargo build -p photocraft --features heif`): official builds include it; without it HEIC files are still recognised and opening one reports that HEIC support isn't included in that build. AVIF encoding is optional; AVIF decoding is not implemented in the current crate. Lossless JPEG XL (.jxl) export uses the pure-Rust `zune-jpegxl` encoder for 8/16-bit gray, RGB and RGBA data; gray+alpha is expanded to RGBA at the same bit depth. JPEG XL import is tracked separately in #2868.
++`photocraft-codecs` provides format detection, capability declarations, decode limits, metadata handling, and encoding for flat images. The default build declares read/write support for PNG, JPEG, TIFF, WebP, GIF, BMP, TGA, ICO, Netpbm/PFM, QOI, OpenEXR, and Radiance HDR. HEIF/HEIC (iPhone and Mac photos) is read-only, decoded in pure Rust by `heic-rs` through the optional `craft-heif` (craft-libs) crate. It is a build-time choice behind the `heif` cargo feature (`cargo build -p photocraft --features heif`): official builds include it; without it HEIC files are still recognised and opening one reports that HEIC support isn't included in that build. AVIF encoding (`avif`) and decoding (`avif-decode`, native targets only) are both optional features; official builds include them, and a build without them recognises `.avif` and reports that the format is unavailable. Lossless JPEG XL (.jxl) export uses the pure-Rust `zune-jpegxl` encoder for 8/16-bit gray, RGB and RGBA data; gray+alpha is expanded to RGBA at the same bit depth. JPEG XL import is tracked separately in #2868.
+ 
+ ## Layered TIFF
+ 
+diff --git a/crates/engine-core/src/cmd/file_cmds/tests.rs b/crates/engine-core/src/cmd/file_cmds/tests.rs
+index b928d5ad1..e100dbd9c 100644
+--- a/crates/engine-core/src/cmd/file_cmds/tests.rs
++++ b/crates/engine-core/src/cmd/file_cmds/tests.rs
+@@ -4548,8 +4548,9 @@ fn folder_listing_takes_every_format_photocraft_opens() {
+     for name in ["a.cr3", "IMG_0001.CR3", "a.orf", "a.raf", "a.rw2", "a.srf", "a.sr2"] {
+         assert!(!super::openable_name(name), "{name}");
+     }
+-    // PhotoCraft does not read AVIF.
+-    assert!(!super::openable_name("a.avif"));
++    // AVIF is openable exactly when the build links a decoder (the `avif-decode` feature): the caps
++    // loop above covers the readable case, so a default-features build still finds it unreadable.
++    assert_eq!(super::openable_name("a.avif"), photocraft_codecs::Format::Avif.caps().read);
+ }
+ 
+ /// Save and Close never writes a source in a format other than its own: a Cineon source, which
+diff --git a/crates/io/Cargo.toml b/crates/io/Cargo.toml
+index 5c152ee77..4f85a28b8 100644
+--- a/crates/io/Cargo.toml
++++ b/crates/io/Cargo.toml
+@@ -14,6 +14,10 @@ workspace = true
+ corpus = []
+ # HEIC/HEIF decode (forwarded to photocraft-codecs; see its `heif` feature).
+ heif = ["photocraft-codecs/heif", "photocraft-formats/heif"]
++# AVIF encode, behind photocraft-codecs' non-default `avif` feature (ravif and rav1e).
++avif = ["photocraft-codecs/avif", "photocraft-formats/avif"]
++# AVIF decode, behind `avif-decode` (native targets only: on wasm32 a decoder panic aborts).
++avif-decode = ["photocraft-codecs/avif-decode"]
+ # Test support for synthetic memory injection, estimate charges and verification across crates.
+ testgen = []
+ # Editable PDF import (experimental): painted paths and embedded-font text become editable
+diff --git a/crates/ui-egui/src/file_dialog/filters.rs b/crates/ui-egui/src/file_dialog/filters.rs
+index 119010542..4db5ff3c6 100644
+--- a/crates/ui-egui/src/file_dialog/filters.rs
++++ b/crates/ui-egui/src/file_dialog/filters.rs
+@@ -108,6 +108,11 @@ impl SaveCopyFormats {
+     }
+ 
+     fn lists_extension(self, ext: &str) -> bool {
++        // AVIF is the one Save As type a build's codec features decide (added in `save_filters`), so
++        // Save a Copy has to recognise a typed `.avif` here as well as in its own list.
++        if ext.eq_ignore_ascii_case("avif") && self.includes(ext) && photocraft_codecs::from_extension(ext).is_some_and(|format| format.caps().write) {
++            return true;
++        }
+         SAVE_FILTERS.iter().any(|(_, exts)| self.includes(exts[0]) && exts.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+     }
+ 
+@@ -146,7 +151,18 @@ pub(super) fn open_filters_named(req: PickRequest, extensions: &[&str], name: &s
+     if !extensions.is_empty() {
+         return req.filter(name, extensions);
+     }
+-    OPEN_FILTERS.iter().fold(req.filter("All Formats", OPEN_EXTS), |req, (name, exts)| req.filter(*name, exts))
++    // AVIF is a build-time codec choice, as HEIF's decoder is: a build without `avif-decode` must
++    // not advertise a format File > Open then refuses.
++    let reads_avif = photocraft_codecs::from_extension("avif").is_some_and(|format| format.caps().read);
++    let mut all: Vec<&str> = OPEN_EXTS.to_vec();
++    if reads_avif {
++        all.push("avif");
++    }
++    let req = OPEN_FILTERS.iter().fold(req.filter("All Formats", &all), |req, (name, exts)| req.filter(*name, exts));
++    if reads_avif {
++        return req.filter("AVIF", &["avif"]);
++    }
++    req
+ }
+ 
+ /// `suggested` with a Netpbm subtype's extension (an opened .pgm) as the neutral .pnm, the name
+@@ -191,6 +207,16 @@ fn save_filters(suggested: &Path, copy: Option<SaveCopyFormats>, formats: Option
+         .filter(|(_, exts)| copy.is_none_or(|formats| formats.includes(exts[0])))
+         .map(|(name, exts)| (name.to_string(), exts.iter().map(|e| e.to_string()).collect()))
+         .collect();
++    // Offered only when this build encodes AVIF, as in `open_filters`, and only where Save a Copy
++    // keeps the samples AVIF can hold. It goes with the other format names, after the three
++    // document types the list leads with.
++    if copy.is_none_or(|formats| formats.includes("avif"))
++        && photocraft_codecs::from_extension("avif").is_some_and(|format| format.caps().write)
++        && !v.iter().any(|(_, listed)| listed.iter().any(|e| e == "avif"))
++    {
++        let at = v.iter().skip(3).position(|(name, _)| name.to_ascii_lowercase().as_str() > "avif").map_or(v.len(), |i| i + 3);
++        v.insert(at, ("AVIF".to_string(), vec!["avif".to_string()]));
++    }
+     // The type the extension is first for (`.psb` starts on PSB, not on PSD's second extension),
+     // else any type that lists it.
+     let own = v.iter().position(|(_, exts)| exts.first() == Some(&ext));
+diff --git a/crates/ui-egui/src/file_dialog/tests.rs b/crates/ui-egui/src/file_dialog/tests.rs
+index d8853e633..d236fad62 100644
+--- a/crates/ui-egui/src/file_dialog/tests.rs
++++ b/crates/ui-egui/src/file_dialog/tests.rs
+@@ -1962,7 +1962,14 @@ fn a_picked_path_that_is_not_valid_unicode_is_an_error() {
+ #[test]
+ fn every_open_format_has_its_own_filter() {
+     let types = open_filters(PickRequest::open("document"), &[]).filters;
+-    assert_eq!(types[0], FileFilter::new("All Formats", filters::OPEN_EXTS), "All Formats comes first");
++    // A build with the AVIF decoder adds it to All Formats and gets its own type; one without must
++    // not advertise a format File > Open then refuses.
++    let reads_avif = photocraft_codecs::Format::Avif.caps().read;
++    let mut all_formats = filters::OPEN_EXTS.to_vec();
++    if reads_avif {
++        all_formats.push("avif");
++    }
++    assert_eq!(types[0], FileFilter::new("All Formats", &all_formats), "All Formats comes first");
+     let mut named: Vec<&str> = filters::OPEN_FILTERS.iter().flat_map(|(_, exts)| exts.iter().copied()).collect();
+     let total = named.len();
+     named.sort_unstable();
+@@ -1975,6 +1982,7 @@ fn every_open_format_has_its_own_filter() {
+     for name in ["Photoshop", "Affinity", "HEIF", "PNG", "JPEG", "TIFF", "Portable Bitmap", "OpenEXR", "Radiance HDR", "Paint.NET", "PDF"] {
+         assert!(names.contains(&name), "{name}");
+     }
++    assert_eq!(names.contains(&"AVIF"), reads_avif, "the AVIF type follows the decoder feature");
+     // A command's own list replaces them all.
+     assert_eq!(open_filters(PickRequest::open("file"), &["cube"]).filters, [FileFilter::new("Supported Files", &["cube"])]);
+ }
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 0043fece2..29ae6c1d7 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -125,7 +125,7 @@ photocraft/
+ │  │  ── I/O ──
+ │  ├─ psd/                     craft-psd       PSD/PSB read + write; its OWN format-level model; depends on nothing in this workspace
+ │  ├─ adobe-assets/            photocraft-adobe-assets  .abr .asl .aco/.ase .grd .pat .csh .atn .cube/.3dl, ACR .xmp presets (standalone, like psd)
+-│  ├─ codecs/                  photocraft-codecs    flat raster decode/encode at format-supported depths; AVIF encode only (feature `avif`), HEIF/HEIC decode only (feature `heif`); no JPEG XL
++│  ├─ codecs/                  photocraft-codecs    flat raster decode/encode at format-supported depths; AVIF encode (feature `avif`) and decode (feature `avif-decode`, native only), HEIF/HEIC decode only (feature `heif`); no JPEG XL
+ │  ├─ affinity/                craft-affinity       bounded native Affinity reader: archive, object stream, layers, vectors, text, pixels (shared in craft-libs)
+ │  ├─ raw/                     photocraft-raw       clean-room camera RAW decode (DNG, CR2, TIFF/EP) + develop pipeline (standalone, like psd)
+ │  ├─ format/                  photocraft-format    native document format (.pcraft bundle): manifest + content-addressed tiles
+diff --git a/docs/file-format-parity.md b/docs/file-format-parity.md
+index f9e96a01e..4c3307a19 100644
+--- a/docs/file-format-parity.md
++++ b/docs/file-format-parity.md
+@@ -16,8 +16,9 @@ dispatch), `crates/psd`, `crates/raw`, `crates/heif`, `crates/affinity`. More de
+ **Summary.** By count, 13 of Photoshop's 31 formats are fully supported in the directions Photoshop supports them, 5 partially (50%,
+ measured). Weighted by use (PSD/PSB 40%, JPEG 15%, PNG 15%, TIFF 10%, camera raw 8%, WebP/AVIF/
+ HEIF/JXL 6%, PDF 3%, everything else 3%), presence is ~80% and ready-for-real-work ~60%: PSD
+-is broad but not yet reliable against Photoshop (gap G1), and Photoshop PDF, AVIF read and JPEG
+-XL are missing (gap G10). Remaining: 300–500 h including PSD fidelity.
++is broad but not yet reliable against Photoshop (gap G1), and Photoshop PDF and JPEG
++XL are missing (gap G10; AVIF reads and writes in official builds, whose CI gate now passes
++`avif,avif-decode`). Remaining: 300–500 h including PSD fidelity.
+ 
+ ## Photoshop's formats
+ 
+@@ -32,7 +33,7 @@ XL are missing (gap G10). Remaining: 300–500 h including PSD fidelity.
+ | GIF | R/W | yes | yes | File › Open keeps the first frame; New Video Layer from File and Video Frames to Layers take every frame, with the timeline rate from the delays (#572). Indexed Color documents save with the document's own colour table, unused entries and transparent index included, and pixel indices unchanged (#11824). Per-frame delays and keeping the frames in `.pcraft` are not done |
+ | BMP | R/W | yes | yes | 8-bit; palette BMPs open in Indexed Color mode and Indexed Color documents save as palette BMPs (no transparency); the resolution is read from and written to the header's pixels per metre (`biXPelsPerMeter`/`biYPelsPerMeter`), whatever the Metadata setting, #13630 |
+ | WebP | R/W | yes | yes | Lossless and our own lossy VP8 encoder; ICC/EXIF/XMP (the CLI's `--metadata none` leaves the document XMP out, #9466); Save keeps an opened file lossy (at its quality) or lossless (#2399); Save for Web (Legacy) writes it too, lossy at its Quality or lossless, a format Photoshop's legacy dialog lacks (#6391). File › Open keeps an animation's first frame; New Video Layer from File and Video Frames to Layers take every frame, with the timeline rate from the durations (#1198) |
+-| AVIF | R/W | no (#463) | optional feature, off by default | |
++| AVIF | R/W | yes (clean-room AV1/HEIF reader, `avif-decode` feature, on in releases) | yes (ravif/rav1e, `avif` feature, on in releases) | 8/10/12-bit read; encode from 8- and 16-bit SDR as 10-bit 4:4:4; the web build stays encode-only |
+ | JPEG XL | R/W | inside DNG only | no | |
+ | HEIF/HEIC | R/W(HEIF) | yes (pure-Rust heic-rs, `heif` feature, on in releases) | no | 8/16-bit |
+ | OpenEXR | R/W | yes | yes | f16/f32; deep EXR and Cryptomatte readers (`corpus/exr`) |
+diff --git a/docs/gaps.md b/docs/gaps.md
+index 295d07e61..1a482b572 100644
+--- a/docs/gaps.md
++++ b/docs/gaps.md
+@@ -431,10 +431,11 @@ without recalibration using subsequent merged PRs. **Human** marks what an agent
+ ## File-format gaps
+ 
+ ### G10. Missing and partial file formats
++- **Progress (2026-11-27):** AVIF now reads and writes in official builds: the CI gate and every packaging script pass `--features avif,avif-decode`, so the open and save pickers, `openable_name` and Batch's "Save in the same format" take AVIF through the codec capability table (#463). A build without the features behaves as before.
+ - **Progress (2026-10-26):** Embedded SVG/PDF-compatible AI/PDF/EPS smart objects can be edited in VectorCraft, including nested PSD payloads. AI/PDF/EPS working copies retain their format with a separate source-bound SVG display preview; native bytes and previews persist through .pcraft and PSD/PSB saves. This does not add standalone EPS/DCS import or establish lossless Adobe round-trip compatibility. See [workflow and limits](embedded-vector-editing.md); estimates and parity percentages are unchanged.
+ - **Missing:** JPEG Options' Matte and progressive Scans (FILE-215-19 partial), TIFF Options' JPEG compression, Pixel Order and Byte Order (the rest landed 2026-11-02, #8827), Photoshop PDF read and its vector/text/multi-page
+   write (FILE-215-10, #2541; a single flattened page now saves via Save As / Save a Copy / CLI,
+-  2026-10-11, #3401), AVIF read (#463) and default-build AVIF write, JPEG XL, JPEG 2000 (#1047),
++  2026-10-11, #3401), default-build AVIF write, JPEG XL, JPEG 2000 (#1047),
+   DICOM, Photoshop EPS write and DCS (generic EPS and AI read since #11631), Pixar, WBMP, MPO/JPS, PICT, Scitex CT, Photoshop
+   Raw; spot plates beyond PSD, TIFF and PDF: the spot ink preview's ink order at overlaps and its
+   look at solidity 0.5 and 1 against reference files (FILE-215-17); .atn,
+diff --git a/packaging/freebsd/package.sh b/packaging/freebsd/package.sh
+index 5b7e0a364..ff33284cf 100755
+--- a/packaging/freebsd/package.sh
++++ b/packaging/freebsd/package.sh
+@@ -70,9 +70,9 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+ # is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
+ # unified into them. cargo reads CARGO_BUILD_TARGET itself, so cross builds need no --target flag.
+ if [[ "$SKIP_BUILD" = 0 ]]; then
+-  (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif --bins)
++  (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode --bins)
+   if [[ "$CROSS" = 0 ]]; then
+-    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif --example man-and-completions)
++    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif,avif,avif-decode --example man-and-completions)
+   fi
+ fi
+ WORK="$CARGO_TARGET_DIR/freebsd-package"
+diff --git a/packaging/linux/flatpak/ai.storyteller.photocraft.yml b/packaging/linux/flatpak/ai.storyteller.photocraft.yml
+index 06efed5f0..3fb340112 100644
+--- a/packaging/linux/flatpak/ai.storyteller.photocraft.yml
++++ b/packaging/linux/flatpak/ai.storyteller.photocraft.yml
+@@ -103,7 +103,7 @@ modules:
+         CRAFT_I18N_DIR: /run/build/photocraft/craft-i18n
+         CRAFT_I18N_REQUIRED: '1'
+     build-commands:
+-      - cargo --offline build --release --locked -p photocraft -p photocraft-cli --features heif
++      - cargo --offline build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode
+       - install -Dm755 target/release/photocraft /app/bin/photocraft
+       - install -Dm755 target/release/photocraft-cli /app/bin/photocraft-cli
+       - install -Dm644 docs/mcp.md /app/share/doc/photocraft/mcp.md
+diff --git a/packaging/linux/package.sh b/packaging/linux/package.sh
+index c845513ec..f9be0a1ad 100755
+--- a/packaging/linux/package.sh
++++ b/packaging/linux/package.sh
+@@ -71,11 +71,11 @@ echo "==> PhotoCraft $VERSION for Linux $ARCH ($FORMATS, channel=${PHOTOCRAFT_BU
+ # unified into them.
+ if [[ "$SKIP_BUILD" = 0 ]]; then
+   if [[ -n "${CROSS_TARGET:-}" ]]; then
+-    (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif --bins --target "$CROSS_TARGET")
+-    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif --example man-and-completions --target "$CROSS_TARGET")
++    (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode --bins --target "$CROSS_TARGET")
++    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif,avif,avif-decode --example man-and-completions --target "$CROSS_TARGET")
+   else
+-    (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif --bins)
+-    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif --example man-and-completions)
++    (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode --bins)
++    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif,avif,avif-decode --example man-and-completions)
+   fi
+ fi
+ BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
+diff --git a/packaging/macos/package.sh b/packaging/macos/package.sh
+index fc2fbad2f..8bc151710 100755
+--- a/packaging/macos/package.sh
++++ b/packaging/macos/package.sh
+@@ -60,7 +60,7 @@ echo "==> PhotoCraft $VERSION for macOS ($ARCH), identity: $IDENTITY, notarize:
+ if [[ "$SKIP_BUILD" = 0 ]]; then
+   args=()
+   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
+-  (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif "${args[@]}")
++  (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode "${args[@]}")
+ fi
+ 
+ rm -rf "$WORK"
+diff --git a/packaging/nightly-common.sh b/packaging/nightly-common.sh
+index 83f6ef36a..831cf3eca 100644
+--- a/packaging/nightly-common.sh
++++ b/packaging/nightly-common.sh
+@@ -33,7 +33,7 @@ nightly_init() {
+ 
+ # Compile only: macOS runs the version query after signing (packaging/macos/nightly-verify.sh).
+ nightly_compile_gui() {
+-  (cd "$ROOT" && PHOTOCRAFT_OVERRIDE_VERSION="$VERSION" cargo build --release --locked -p photocraft --features heif --target "$NIGHTLY_RUST_TARGET")
++  (cd "$ROOT" && PHOTOCRAFT_OVERRIDE_VERSION="$VERSION" cargo build --release --locked -p photocraft --features heif,avif,avif-decode --target "$NIGHTLY_RUST_TARGET")
+   NIGHTLY_GUI="$CARGO_TARGET_DIR/$NIGHTLY_RUST_TARGET/release/photocraft"
+   [[ -f "$NIGHTLY_GUI" && ! -L "$NIGHTLY_GUI" ]] || nightly_die 'the owned GUI build did not produce a regular executable'
+   [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$PHOTOCRAFT_BUILD_SHA" && -z "$(git -C "$ROOT" status --porcelain)" ]] || nightly_die 'source changed during the build'
+diff --git a/packaging/windows/nightly.ps1 b/packaging/windows/nightly.ps1
+index 5eaa20263..8bbb4ed65 100644
+--- a/packaging/windows/nightly.ps1
++++ b/packaging/windows/nightly.ps1
+@@ -84,7 +84,7 @@ try {
+   $env:PHOTOCRAFT_OVERRIDE_VERSION = $Version
+   $env:PHOTOCRAFT_REQUIRE_WINRES = '1'
+   $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+-  cargo build --release --locked -p photocraft --features heif --target $Target
++  cargo build --release --locked -p photocraft --features heif,avif,avif-decode --target $Target
+   if ($LASTEXITCODE -ne 0) { throw "nightly cargo build failed: $LASTEXITCODE" }
+ } finally {
+   $env:PHOTOCRAFT_BUILD_CHANNEL = $oldChannel
+diff --git a/packaging/windows/package.ps1 b/packaging/windows/package.ps1
+index 5d4279a00..b421523ba 100644
+--- a/packaging/windows/package.ps1
++++ b/packaging/windows/package.ps1
+@@ -77,7 +77,7 @@ if (-not $SkipBuild) {
+   [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+   # Fail the build (rather than warn) if the icon/VERSIONINFO can't be embedded.
+   $env:PHOTOCRAFT_REQUIRE_WINRES = '1'
+-  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p photocraft -p photocraft-cli --features heif --target $Target }
++  Invoke-Native "cargo build ($Target)" { cargo build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode --target $Target }
+ }
+ 
+ $Bin = Join-Path $TargetDir "$Target\release"
+diff --git a/xtask/src/main.rs b/xtask/src/main.rs
+index 07aa6830f..1112c674e 100644
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -46,7 +46,7 @@ commands:
+   ci [lint | archive [--gpu-shard] | build | tests [--from <dir> [--shard <k>]] [--gpu | --no-gpu] | <step>]
+                   the CI gate: fmt --check, egui-fork, clippy -D warnings, layers, panel-commands, script-hosts, scorecard (a stale file warns),
+                   tests (nextest --profile ci), panic_hunt, doctests, wasm and the i18n-report, with --locked
+-                  --features heif (stops at first failure). The gate splits it over its jobs: `lint` runs the
++                  --features heif,avif,avif-decode (stops at first failure). The gate splits it over its jobs: `lint` runs the
+                   steps that need no test build; `archive` builds the tests into the nextest archive at
+                   $NEXTEST_ARCHIVE_FILE (the gate's build job, which then runs `doctest`), or with $NEXTEST_ARCHIVE_DIR one
+                   archive per gate shard ($GATE_SHARDS of them, at $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME), each
+@@ -389,7 +389,7 @@ fn step_fmt(_: &CiOptions) -> Result<(), String> {
+ fn step_clippy(_: &CiOptions) -> Result<(), String> {
+     let mut c = cargo();
+     c.arg("clippy").args(gate_args(&[], false)).args(["--all-targets", "--keep-going", "--", "-D", "warnings"]);
+-    run(c, "cargo clippy --workspace --locked --features heif --all-targets --keep-going -- -D warnings")
++    run(c, "cargo clippy --workspace --locked --features heif,avif,avif-decode --all-targets --keep-going -- -D warnings")
+ }
+ 
+ fn step_doctest(o: &CiOptions) -> Result<(), String> {
+@@ -413,6 +413,9 @@ fn step_i18n(_: &CiOptions) -> Result<(), String> {
+ /// Workspace packages that expose the optional decoder used by official builds.
+ const HEIF_PACKAGES: [&str; 4] = ["photocraft", "photocraft-cli", "photocraft-io", "photocraft-web"];
+ 
++/// Workspace packages that expose the optional AVIF codecs used by official native builds.
++const AVIF_PACKAGES: [&str; 3] = ["photocraft", "photocraft-cli", "photocraft-io"];
++
+ /// The archive's real-file tests require the corpus fetched by scripts/ci-test-shard.sh.
+ const CORPUS_FEATURES: [(&str, &str); 2] = [("photocraft-io", "photocraft-io/corpus"), ("photocraft-engine", "photocraft-engine/corpus")];
+ 
+@@ -423,6 +426,10 @@ fn gate_args(exclude: &[String], corpus: bool) -> Vec<String> {
+     if HEIF_PACKAGES.into_iter().any(selected) {
+         features.push("heif");
+     }
++    // The web build has no AVIF feature to forward: its decoder is native only.
++    if AVIF_PACKAGES.into_iter().any(selected) {
++        features.extend(["avif", "avif-decode"]);
++    }
+     if corpus {
+         features.extend(CORPUS_FEATURES.into_iter().filter_map(|(package, feature)| selected(package).then_some(feature)));
+     }
+@@ -918,7 +925,7 @@ mod ci_tests {
+             exclude: vec!["photocraft-web".into()],
+             corpus: false,
+         };
+-        let build = "--workspace --locked --features heif --exclude photocraft-web --lib --bins --tests";
++        let build = "--workspace --locked --features heif,avif,avif-decode --exclude photocraft-web --lib --bins --tests";
+         let args = nextest_args(&options, false, Some("package(g)"), None).join(" ");
+         assert_eq!(args, format!("nextest run --profile ci {build} --partition hash:2/3 -E not (package(g))"));
+         let gpu = CiOptions { selection: Selection::Gpu, partition: None, ..options.clone() };
+@@ -931,11 +938,11 @@ mod ci_tests {
+         assert_eq!(test_build_args(&here.exclude, false).join(" "), build);
+         assert_eq!(
+             test_build_args(&here.exclude, true).join(" "),
+-            "--workspace --locked --features heif,photocraft-io/corpus,photocraft-engine/corpus --exclude photocraft-web --lib --bins --tests"
++            "--workspace --locked --features heif,avif,avif-decode,photocraft-io/corpus,photocraft-engine/corpus --exclude photocraft-web --lib --bins --tests"
+         );
+         // A package the build leaves out cannot get a feature.
+         let args = test_build_args(&["photocraft-io".to_string()], true).join(" ");
+-        assert!(args.contains("--features heif,photocraft-engine/corpus ") && !args.contains("photocraft-io/corpus"), "{args}");
++        assert!(args.contains("--features heif,avif,avif-decode,photocraft-engine/corpus ") && !args.contains("photocraft-io/corpus"), "{args}");
+     }
+ 
+     #[test]
+-- 
+2.43.0
+

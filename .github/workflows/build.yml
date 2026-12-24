@@ -1,0 +1,56 @@
+name: Build PhotoCraft with AVIF (Windows)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "10"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/photocraft
+          ref: 8514f6e448e083b0949ae4d168fb1434e7eb3578
+          path: photocraft
+          persist-credentials: false
+      - name: Apply the AVIF patch
+        working-directory: photocraft
+        run: git apply --verbose ../build/photocraft-avif.patch
+      - name: Build
+        working-directory: photocraft
+        run: |
+          rustup show
+          cargo build --release --locked -p photocraft -p photocraft-cli --features heif,avif,avif-decode --target x86_64-pc-windows-msvc
+      - name: Collect
+        run: |
+          mkdir out
+          cp photocraft/target/x86_64-pc-windows-msvc/release/{photocraft,photocraft-cli}.exe out/
+          cp photocraft/{LICENSE-MIT,LICENSE-APACHE,NOTICE,ATTRIBUTION.md} out/
+          cp -r photocraft/licenses out/licenses
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: photocraft-avif-windows
+          path: out
+          if-no-files-found: error
+      - name: Test AVIF saving and opening
+        run: |
+          png=$(git -C photocraft ls-files '*.png' | head -1)
+          out/photocraft-cli.exe convert "photocraft/$png" test.avif
+          out/photocraft-cli.exe convert test.avif back.png
+          ls -l test.avif back.png
